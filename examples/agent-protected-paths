@@ -1,0 +1,21 @@
+# Copy to your repo root as .agent-protected-paths.
+# gitignore-style globs: the agent must ask before Edit/Write on a match. `!` exempts. Later lines win.
+
+# Applied database migrations are history: change them with a new migration.
+supabase/migrations/**
+db/migrations/**
+
+# Secrets and signing material.
+.env*
+!.env.example
+*.p8
+*.p12
+*.keystore
+*.jks
+google-services.json
+GoogleService-Info.plist
+
+# Security rules and CI, where a quiet edit changes who can do what.
+firestore.rules
+storage.rules
+.github/workflows/

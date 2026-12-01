@@ -1,0 +1,26 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I -S /path/to/agent-guardrails/hooks/gate-irreversible.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Agent|Task|Workflow|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I -S /path/to/agent-guardrails/hooks/gate-agent-start.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

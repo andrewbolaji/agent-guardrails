@@ -1,0 +1,32 @@
+# Codex side of the irreversible-action gate (the Claude Code side is hooks/gate_core.py).
+# Starlark execpolicy prefix rules: prompt = ask the human first. Prefix matching cannot see later flags or branches,
+# so every git push prompts (the Claude Code hook is finer: it only asks for main/master and force).
+# Not coverable here: SQL inside a command string, MCP send/publish tools, protected-path file edits.
+
+def gate(pattern, why, match=[], not_match=[]):
+    prefix_rule(pattern = pattern, decision = "prompt", justification = why, match = match, not_match = not_match)
+
+gate(["git", "push"], "git push needs approval here. The Claude Code hook asks only for main/master and force.",
+     match = [["git", "push", "origin", "main"]], not_match = [["git", "status"]])
+gate(["gh", "pr", "merge"], "gh pr merge cannot be undone cleanly.")
+gate(["gh", "repo", "delete"], "Deletes a GitHub repository.")
+gate(["gh", "release", "create"], "Publishes a release.")
+
+gate(["vercel", ["deploy", "promote", "--prod"]], "Vercel deploy or promote may reach production.")
+gate(["firebase", "deploy"], "Firebase deploy goes live.")
+gate(["supabase", "db", ["push", "reset"]], "Changes the Supabase database.")
+gate(["supabase", "functions", "deploy"], "Deploys a Supabase function.")
+gate(["scripts/deploy-supabase.sh"], "Project Supabase deploy script.")
+gate(["./scripts/deploy-supabase.sh"], "Project Supabase deploy script.")
+gate(["netlify", "deploy"], "Netlify deploy (production with --prod).")
+gate(["wrangler", ["deploy", "publish"]], "Cloudflare Worker deploy.")
+
+gate(["asc", "review", "submit"], "App Store submission.")
+gate(["asc", "submit"], "App Store submission.")
+gate(["eas", "submit"], "Store submission.")
+gate(["fastlane", ["deliver", "supply"]], "Store upload.")
+gate(["deliver"], "Store upload.")
+gate(["supply"], "Store upload.")
+
+gate(["rm", ["-rf", "-fr", "-r", "-R", "-Rf", "-rF"]], "Recursive delete. Allowed in /tmp and scratch dirs; confirm the path.",
+     match = [["rm", "-rf", "build"]], not_match = [["rm", "file.txt"]])
