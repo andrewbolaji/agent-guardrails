@@ -23,7 +23,9 @@ class BudgetGate(unittest.TestCase):
         self.stamp()
 
     def stamp(self, age=0, **kw):
-        s = dict(claude_week=28, claude_5h=35, codex_week=40, ts=time.time() - age)
+        ts = time.time() - age
+        s = dict(claude_week=28, claude_5h=35, codex_week=40,
+                 claude_week_ts=ts, claude_5h_ts=ts, codex_week_ts=ts)
         s.update(kw)
         with open(g.STAMP, "w") as f:
             json.dump(s, f)
@@ -100,6 +102,37 @@ class EndToEnd(unittest.TestCase):
         with open(self.env["AGENT_START_LOG"]) as f:
             row = json.loads(f.readline())
         self.assertEqual((row["model"], row["effort"], row["kind"]), ("sonnet", "medium", "claude"))
+
+    def test_updating_one_meter_does_not_refresh_the_others(self):
+        ev = {"tool_name": "Agent", "tool_input": OK}
+        codex_ev = {"tool_name": "Bash", "tool_input": {"command": CX}}
+        stale = time.time() - 4 * 3600
+        with open(self.env["USAGE_STAMP"], "w") as f:
+            json.dump(dict(claude_week=20, claude_5h=10, ts=stale,
+                           claude_week_ts=stale, claude_5h_ts=stale), f)
+
+        def update(*args):
+            subprocess.run([sys.executable, USAGE, *args], env=self.env, check=True, capture_output=True)
+
+        def denied(event):
+            out = json.loads(self.hook(event).stdout)["hookSpecificOutput"]
+            self.assertEqual(out["permissionDecision"], "deny")
+            return out["permissionDecisionReason"]
+
+        self.assertIn("usage", denied(ev))
+        update("--codex-week", "30")
+        self.assertEqual(self.hook(codex_ev).stdout, "")
+        self.assertIn("usage", denied(ev))
+        update("--claude-week", "20")
+        self.assertIn("claude_5h", denied(ev))
+        update("--claude-5h", "10")
+        self.assertEqual(self.hook(ev).stdout, "")
+
+    def test_legacy_shared_timestamp_needs_fresh_readings(self):
+        with open(self.env["USAGE_STAMP"], "w") as f:
+            json.dump(dict(claude_week=20, claude_5h=10, ts=time.time()), f)
+        out = self.hook({"tool_name": "Agent", "tool_input": OK}).stdout
+        self.assertIn('"permissionDecision": "deny"', out)
 
     def test_usage_check_requires_a_reading(self):
         r = subprocess.run([sys.executable, USAGE], env=self.env, capture_output=True, text=True)

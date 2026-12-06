@@ -66,14 +66,14 @@ class HookProcess(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def run_hook(self, event, raw=None, cwd_branch=None):
+    def run_hook(self, event, raw=None, deny_domains=DENY):
         r = subprocess.run([sys.executable, "-I", "-S", HOOK], input=raw if raw is not None else json.dumps(event),
-                           capture_output=True, text=True, env=self.env)
+                           capture_output=True, text=True, env=dict(self.env, GATE_DENY_DOMAINS=deny_domains))
         self.assertEqual(r.returncode, 0, r.stderr)
         return r
 
-    def decision(self, event):
-        out = self.run_hook(event).stdout.strip()
+    def decision(self, event, deny_domains=DENY):
+        out = self.run_hook(event, deny_domains=deny_domains).stdout.strip()
         return json.loads(out)["hookSpecificOutput"]["permissionDecision"] if out else None
 
     def bash(self, cmd, cwd=None):
@@ -97,19 +97,54 @@ class HookProcess(unittest.TestCase):
         self.assertEqual(self.decision(self.bash("git push", cwd=main_repo)), "ask")
         self.assertIsNone(self.decision(self.bash("git push origin feature-y", cwd=main_repo)))
 
+    def test_bare_push_uses_git_c_target_and_prompts_if_unknown(self):
+        main_repo = os.path.join(self.tmp, "main-target")
+        os.makedirs(os.path.join(main_repo, ".git"), exist_ok=True)
+        with open(os.path.join(main_repo, ".git", "HEAD"), "w") as f:
+            f.write("ref: refs/heads/main\n")
+        for cwd, cmd, decision in (
+            (self.repo, "git -C ../main-target push", "ask"),
+            (main_repo, "git -C ../repo push origin HEAD", None),
+            (self.repo, "git -C .. -C main-target push", "ask"),
+            (self.repo, "git -C missing push", "ask"),
+            (self.repo, "cd ../main-target && git push", "ask"),
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.decision(self.bash(cmd, cwd=cwd)), decision)
+
     def test_mcp_tools_judged_by_verb(self):
         for tool in MCP_ALLOW:
             with self.subTest(tool=tool):
                 self.assertIsNone(self.decision({"tool_name": tool, "cwd": self.repo, "tool_input": {}}))
         for tool in MCP_ASK:
             with self.subTest(tool=tool):
-                self.assertEqual(self.decision({"tool_name": tool, "cwd": self.repo, "tool_input": {}}), "ask")
+                self.assertEqual(self.decision({"tool_name": tool, "cwd": self.repo, "tool_input": {}}, deny_domains=""), "ask")
 
     def test_deny_listed_recipient_is_denied(self):
         ev = {"tool_name": "mcp__gmail__send_message", "cwd": self.repo, "tool_input": {"to": f"desk@{DENY}"}}
         self.assertEqual(self.decision(ev), "deny")
         ev["tool_input"]["to"] = "friend@example.com"
         self.assertEqual(self.decision(ev), "ask")
+
+    def test_hard_deny_requires_known_recipients(self):
+        for verb, args, decision in (
+            ("send_message", {"to": ["Safe Name <friend@example.com>"], "cc": []}, "ask"),
+            ("send_message", {"to": ["friend@example.com"], "bcc": [f"a@sub.{DENY}"]}, "deny"),
+            ("send_message", {"draft_id": "D1", "body": "friend@example.com"}, "deny"),
+            ("send_message", {"to": ["friend@example.com", "unknown"]}, "deny"),
+            ("send_message", {"to": [{"email": "friend@example.com", "id": "contact1"}]}, "deny"),
+            ("send_message", {"to": [{"address": "friend@example.com", "email": f"desk@{DENY}"}]}, "deny"),
+            ("reply", {"thread_id": "T1"}, "deny"),
+            ("reply", {"message_id": "M1", "to": "friend@example.com"}, "deny"),
+            ("reply", {"replyAll": True, "to": "friend@example.com"}, "deny"),
+            ("forward", {"message_id": "M2", "to": f"desk@{DENY}"}, "deny"),
+            ("forward", {"message_id": "M2"}, "deny"),
+            ("forward", {"to": "friend@example.com"}, "ask"),
+            ("send_message", {"to": f"friend@{DENY}.example.com"}, "ask"),
+        ):
+            with self.subTest(verb=verb, args=args):
+                ev = {"tool_name": f"mcp__mail__{verb}", "cwd": self.repo, "tool_input": args}
+                self.assertEqual(self.decision(ev), decision)
 
     def test_protected_paths(self):
         for rel, tool in EDIT_ALLOW:

@@ -16,7 +16,7 @@ brick a session.
 Configuration (environment variables, all optional):
   GATE_LOG           escalation log path (default ~/.claude/gate-log.jsonl)
   GATE_DENY_DOMAINS  comma-separated recipient domains an agent may never contact
-                     through an MCP send/reply/forward tool (default: none)
+                     through an MCP send/reply/forward tool (default: none). An unknown recipient is denied when configured.
 """
 import json, os, sys, time
 
@@ -71,16 +71,23 @@ def log(event, category, tool, detail, decision):
 
 def current_branch(cwd):
     """Read the branch from .git/HEAD without spawning git (worktrees use a .git file)."""
-    d = cwd or os.getcwd()
+    if not cwd or not os.path.isdir(cwd):
+        return ""
+    d = os.path.realpath(cwd)
     while True:
         g = os.path.join(d, ".git")
         if os.path.exists(g):
             try:
                 if os.path.isfile(g):
-                    gd = open(g).read().strip().split("gitdir:", 1)[1].strip()
-                    g = gd if os.path.isabs(gd) else os.path.join(d, gd)
-                head = open(os.path.join(g, "HEAD")).read().strip()
-                return head.split("refs/heads/", 1)[1] if "refs/heads/" in head else ""
+                    with open(g) as f:
+                        line = f.read().strip()
+                    if not line.startswith("gitdir:"):
+                        return ""
+                    g = os.path.join(d, line.removeprefix("gitdir:").strip())
+                with open(os.path.join(g, "HEAD")) as f:
+                    head = f.read().strip()
+                prefix = "ref: refs/heads/"
+                return head[len(prefix):] if head.startswith(prefix) else ""
             except Exception:
                 return ""
         p = os.path.dirname(d)
@@ -128,9 +135,23 @@ def segments(cmd):
 
 def git_rule(s, cwd):
     i = 1
-    while i < len(s):  # skip global options such as `git -C dir` before the subcommand
-        if s[i] in ("-C", "-c", "--git-dir", "--work-tree"):
+    explicit_git_dir = bool(os.environ.get("GIT_DIR"))
+    while i < len(s):
+        if s[i] == "-C" and i + 1 < len(s):
+            path = s[i + 1]
+            if path:
+                if any(c in path for c in "$`~*?[") or not (cwd or os.path.isabs(path)):
+                    cwd = ""
+                else:
+                    target = os.path.join(cwd, path)
+                    cwd = os.path.realpath(target) if os.path.isdir(target) else ""
             i += 2
+        elif s[i] in ("-c", "--git-dir", "--work-tree", "--namespace", "--config-env"):
+            explicit_git_dir |= s[i] == "--git-dir"
+            i += 2
+        elif s[i].startswith("--git-dir="):
+            explicit_git_dir = True
+            i += 1
         elif s[i].startswith("-"):
             i += 1
         else:
@@ -150,8 +171,12 @@ def git_rule(s, cwd):
     main = ("main", "master")
     if any(r.split(":")[-1].replace("refs/heads/", "") in main for r in refs):
         return ("git-push-main", "git push to main/master")
-    if (not refs or "HEAD" in refs) and current_branch(cwd) in main:
-        return ("git-push-main", "git push from main/master")
+    if not refs or "HEAD" in refs:
+        branch = "" if explicit_git_dir else current_branch(cwd)
+        if not branch:
+            return ("git-push-unknown", "git push target branch could not be established")
+        if branch in main:
+            return ("git-push-main", "git push from main/master")
     return None
 
 
@@ -228,6 +253,52 @@ def command_rule(s, cwd):
     return sql_rule(s)
 
 
+RECIPIENT_FIELDS = {"to", "cc", "bcc", "recipient", "recipients",
+                    "torecipients", "ccrecipients", "bccrecipients"}
+MESSAGE_VERBS = {"send", "reply", "forward"}
+RECIPIENT_REFERENCES = {"draft", "draftid", "inreplyto", "replyall", "threadid",
+                        "messageid", "conversationid", "recipientid", "contactid"}
+
+
+def recipient_domains(tin):
+    """Return domains from an explicit envelope, or None if the provider may resolve recipients."""
+    from email.policy import default
+
+    domains = set()
+    for key, values in tin.items():
+        field = re.sub(r"[_-]", "", key.lower())
+        # A message or draft reference can add recipients beyond the fields in the hook event.
+        if values and (field in RECIPIENT_REFERENCES or re.search(r"(?:^|[_-])ids?$|(?:Id|Ids|ID|IDs)$", key)):
+            return None
+        if field not in RECIPIENT_FIELDS:
+            continue
+        if values is None or values == "":
+            continue
+        values = values if isinstance(values, list) else [values]
+        expanded = []
+        for value in values:
+            # A recipient object can carry both keys; check every address it names.
+            if isinstance(value, dict) and set(value) <= {"address", "email", "name"}:
+                found = [value[k] for k in ("address", "email") if value.get(k)]
+                expanded.extend(found or [None])
+            else:
+                expanded.append(value)
+        for value in expanded:
+            if not isinstance(value, str) or not value.strip() or "\r" in value or "\n" in value:
+                return None
+            try:
+                header = default.header_factory("To", value)
+                if header.defects or not header.addresses:
+                    return None
+                for address in header.addresses:
+                    if not address.username or not re.fullmatch(r"[a-z0-9.-]+", address.domain, re.I):
+                        return None
+                    domains.add(address.domain.lower().rstrip("."))
+            except (ValueError, IndexError, RecursionError):
+                return None
+    return domains or None
+
+
 def mcp_rule(tool, tin):
     """Judge an MCP tool by the verbs in its name: read verbs pass, send/publish/delete verbs ask."""
     load_re()
@@ -238,10 +309,13 @@ def mcp_rule(tool, tin):
     hit = [w for w in words if w in RISKY_WORDS]
     if not hit:
         return None
-    payload = json.dumps(tin).lower()
-    for domain in DENY_DOMAINS:
-        if "@" + domain in payload or "." + domain in payload:
-            return ("denied-recipient", f"{domain} is on the deny list. The owner must send this personally.", "deny")
+    if DENY_DOMAINS and MESSAGE_VERBS.intersection(words):
+        domains = recipient_domains(tin)
+        if domains is None:
+            return ("unknown-recipient", "Recipient domains could not be verified. The owner must send this personally.", "deny")
+        for denied in DENY_DOMAINS:
+            if any(domain == denied or domain.endswith("." + denied) for domain in domains):
+                return ("denied-recipient", f"{denied} is on the deny list. The owner must send this personally.", "deny")
     return ("mcp-" + hit[0], f"{tool} sends, publishes or deletes outside this machine", "ask")
 
 
@@ -306,8 +380,12 @@ def decide(event):
         cmd = tin.get("command", "")
         if not any(h in cmd for h in BASH_HINTS):
             return None
+        git_cwd = cwd
         for s in segments(cmd):
-            r = command_rule(s, cwd)
+            if os.path.basename(s[0]) in ("cd", "pushd", "popd"):
+                # Shell operators and subshells can make the directory change conditional.
+                git_cwd = ""
+            r = command_rule(s, git_cwd if os.path.basename(s[0]) == "git" else cwd)
             if r:
                 return r[0], r[1], "ask", " ".join(s)
     elif tool.startswith("mcp__"):

@@ -17,7 +17,7 @@ Configuration (environment variables, all optional):
   GATE_USAGE_CAP    percent of a budget at which starts need explicit approval (default 90)
   GATE_USAGE_MAX_AGE_HOURS  how old a usage reading may be (default 3)
 """
-import json, os, re, sys, time
+import json, math, os, re, sys, time
 
 HOME = os.path.expanduser("~")
 STAMP = os.environ.get("USAGE_STAMP", f"{HOME}/.claude/usage-check.json")
@@ -33,7 +33,8 @@ CODEX = re.compile(r"(?:^|[;&|(]\s*|\b(?:nohup|nice(?:\s+-n\s*\d+)?|env|exec|tim
 
 def check(tool, inp, now=None):
     """Return (problems, record). record is None when the call is not an agent start."""
-    now = now or time.time()
+    if now is None:
+        now = time.time()
     problems, rec, kind = [], {}, None
     if tool in ("Agent", "Task"):
         sub = inp.get("subagent_type") or "general-purpose"
@@ -67,13 +68,23 @@ def check(tool, inp, now=None):
             s = json.load(f)
     except Exception:
         s = {}
-    if now - s.get("ts", 0) > MAX_AGE:
-        problems.append("no recent usage reading: read usage, then run hooks/usage-check.py")
+    if not isinstance(s, dict):
+        s = {}
     keys = ("claude_week", "claude_5h") if kind == "claude" else ("codex_week",)
-    over = [f"{k} {s[k]:g}%" for k in keys if s.get(k) is not None and s[k] >= CAP]
-    missing = [k for k in keys if s.get(k) is None]
-    if missing and s:
-        problems.append("usage reading is missing " + ", ".join(missing))
+
+    def valid_number(value):
+        return type(value) in (int, float) and 0 <= value < math.inf
+
+    missing = [k for k in keys if not valid_number(s.get(k))]
+    stale = [k for k in keys if k not in missing and
+             (not valid_number(s.get(k + "_ts")) or not 0 <= now - s[k + "_ts"] <= MAX_AGE)]
+    if missing:
+        problems.append("usage reading is missing or invalid for " + ", ".join(missing))
+    if stale:
+        problems.append("no recent usage reading for " + ", ".join(stale))
+    if missing or stale:
+        problems.append("read usage, then run hooks/usage-check.py")
+    over = [f"{k} {s[k]:g}%" for k in keys if k not in missing and s[k] >= CAP]
     if over and APPROVAL_TOKEN not in (inp.get("command") or "") + (inp.get("prompt") or ""):
         problems.append(f"over {CAP:g}% ({', '.join(over)}): ask the owner, then quote their yes as {APPROVAL_TOKEN}...")
     rec.update(kind=kind, ts=int(now), usage={k: s.get(k) for k in keys})

@@ -20,7 +20,7 @@ on every tool call.
 | Hook | Runs on | Decision | Catches |
 |---|---|---|---|
 | `gate-irreversible.py` | every Bash, Edit/Write and MCP tool call | `ask` (or `deny`) | push to main or force push, `gh pr merge`, production deploys (Vercel, Firebase, Supabase, Netlify, Cloudflare), App Store and Play submissions, `rm -r` outside scratch space, `DROP`/`TRUNCATE`, MCP tools that send, publish, share or delete, edits to files in `.agent-protected-paths` |
-| `gate-agent-start.py` | every sub-agent start (Agent, Task, Workflow, `codex exec`) | `deny` until fixed | no model chosen, no effort level chosen, no usage reading in the last 3 hours, budget over 90% without a quoted human approval |
+| `gate-agent-start.py` | every sub-agent start (Agent, Task, Workflow, `codex exec`) | `deny` until fixed | no model chosen, no effort level chosen, a missing or stale reading for any required meter, budget over 90% without a quoted human approval |
 | `codex/irreversible-gate.rules` | Codex CLI commands | `prompt` | the same irreversible commands, within the limits of Codex prefix rules |
 
 Everything else passes silently, so the human only sees the prompts that matter.
@@ -38,8 +38,10 @@ $ echo '{"tool_name":"Bash","cwd":".","tool_input":{"command":"cd app && git pus
   subshells, stripped of wrappers (`sudo`, `env`, `nohup`, `FOO=1`) and followed into `bash -c '...'`.
   So `cd x && nohup sh -c 'git push origin main'` is caught, while `git commit -m "git push origin main"`
   is not a false alarm.
-- **Branch-aware git rules.** A bare `git push` only asks when the current branch is `main` or `master`.
-  The branch is read from `.git/HEAD` (worktrees included) without spawning `git`.
+- **Branch-aware git rules.** A bare `git push` asks from `main` or `master` and when the target branch
+  cannot be established. The hook follows Git's `-C` options in order and reads the target's `.git/HEAD`
+  (worktrees included) without spawning Git. A preceding shell directory change leaves the target
+  uncertain unless Git gets an absolute directory.
 - **Fail open, loudly.** A hook that crashes on every call would lock the human out of their own
   session. Any exception prints a warning to stderr and allows the action. Tests cover this path.
 - **Fast enough to run on every call.** Most calls are decided by a substring pre-filter before `re`
@@ -47,8 +49,11 @@ $ echo '{"tool_name":"Bash","cwd":".","tool_input":{"command":"cd app && git pus
   holds the median cost under 100 ms of CPU over a bare interpreter start.
 - **MCP tools judged by verb.** Tool names such as `gmail__send_message` or `drive__share_file` are split
   into words; read verbs pass, send/publish/share/delete verbs ask. New MCP servers are covered without
-  a rule per tool. A configurable deny list (`GATE_DENY_DOMAINS`) blocks outbound messages to recipients
-  a human must always handle personally.
+  a rule per tool. With `GATE_DENY_DOMAINS` configured, sends, replies and forwards are denied for listed
+  domains and their subdomains. They are also denied when the hook cannot read a complete set of
+  explicit recipient addresses, including `to`, `cc` and `bcc`. A tool call that resolves recipients
+  from a draft, message or thread ID is denied even if it also supplies an address. The hook has no
+  access to provider-side recipient lookups. Explicit permitted addresses still require human approval.
 - **Per-repo protected paths.** A `.agent-protected-paths` file uses `.gitignore` syntax (`**`, anchors,
   `!` exemptions, last match wins) so each project lists its own migrations, keys and security rules.
 - **An audit trail without secrets.** Each gated action appends one JSON line (time, project, category,
@@ -56,9 +61,9 @@ $ echo '{"tool_name":"Bash","cwd":".","tool_input":{"command":"cd app && git pus
   credentials in URLs. `gate-log-summary.py` turns it into weekly counts, which shows whether a rule is
   catching real risk or is so noisy that people approve without reading.
 - **Budget rules enforced at the start, not the end.** The agent-start gate refuses to launch a
-  sub-agent without an explicit model and effort level and a usage reading less than three hours old.
-  Over the cap, the only way through is to quote the human's approval in the call, which also lands in
-  the log.
+  covered sub-agent start when any required meter lacks a fresh reading (both Claude meters for
+  Claude starts, the Codex weekly meter for Codex launches). Calls that set the model and effort
+  must name both. Over the cap, quote the human's approval in the call.
 
 ## Install
 
@@ -86,16 +91,19 @@ For Codex, copy `codex/irreversible-gate.rules` to `~/.codex/rules/`.
 | `GATE_USAGE_CAP` | `90` | percent of a budget that needs explicit approval |
 | `GATE_USAGE_MAX_AGE_HOURS` | `3` | how old a usage reading may be |
 
-Record a usage reading (percent of each budget) before starting agents:
+Record a usage reading (percent used on each budget) before starting agents:
 
 ```sh
 python3 hooks/usage-check.py --claude-week 28 --claude-5h 35 --codex-week 40
 ```
 
+Each reading is fresh for three hours by default. Supplying one meter updates only that meter's
+timestamp. Refresh any older readings saved with a single shared timestamp.
+
 ## Tests
 
 ```sh
-python3 -m unittest discover -s tests -v   # 25 tests covering over 100 scenarios via subTest
+python3 -m unittest discover -s tests -v   # Python tests and end-to-end hook checks
 sh codex/test-codex-rules.sh                # Codex rules, skipped if the codex CLI is absent
 ```
 
