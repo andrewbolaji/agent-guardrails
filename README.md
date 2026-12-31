@@ -1,29 +1,47 @@
-# agent-guardrails
+# Agent Guardrails
 
-[![CI](https://github.com/andrewbolaji/agent-guardrails/actions/workflows/ci.yml/badge.svg)](https://github.com/andrewbolaji/agent-guardrails/actions/workflows/ci.yml)
-![Python](https://img.shields.io/badge/python-3.10%2B-blue)
-![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![CI](https://github.com/andrewbolaji/agent-guardrails/actions/workflows/ci.yml/badge.svg)](https://github.com/andrewbolaji/agent-guardrails/actions/workflows/ci.yml) ![Python](https://img.shields.io/badge/python-3.10%2B-blue) ![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-Guardrails for AI coding agents that run with real permissions. Two small hooks for
-[Claude Code](https://docs.claude.com/en/docs/claude-code/hooks), plus matching rules for the Codex CLI,
-that make an agent stop and ask a human before it does something that cannot be undone, and stop it
-from spending a model budget without a recent reading of how much is left.
+Hooks that make an AI coding agent stop and ask before it does something that can't be undone. For [Claude Code](https://docs.claude.com/en/docs/claude-code/hooks), with matching rules for the Codex CLI.
 
-I run Claude Code and Codex side by side on several production apps (Flutter, React, Supabase, Firebase),
-often in autonomous modes. Instructions in a prompt are advice; an agent that is 40 steps into a task
-can forget them. These hooks move the rules that must always hold out of prose and into code that runs
-on every tool call.
+[Install](#install) · [Settings](#settings) · [How I work with agents](https://andrewbolaji.com/how-i-work)
 
-## What it does
+## Problem
 
-| Hook | Runs on | Decision | Catches |
-|---|---|---|---|
-| `gate-irreversible.py` | every Bash, Edit/Write and MCP tool call | `ask` (or `deny`) | push to main or force push, `gh pr merge`, production deploys (Vercel, Firebase, Supabase, Netlify, Cloudflare), App Store and Play submissions, `rm -r` outside scratch space, `DROP`/`TRUNCATE`, MCP tools that send, publish, share or delete, edits to files in `.agent-protected-paths` |
-| `gate-agent-start.py` | every sub-agent start (Agent, Task, Workflow, `codex exec`) | `deny` until fixed | no model chosen, no effort level chosen, a missing or stale reading for any required meter, budget over 90% without a quoted human approval |
-| `codex/irreversible-gate.rules` | Codex CLI commands | `prompt` | the same irreversible commands, within the limits of Codex prefix rules |
+I run Claude Code and Codex side by side on several production apps, often without watching every step. A rule in a prompt is advice, and an agent 40 steps into a task can forget it. Two mistakes are expensive:
 
-Everything else passes silently, so the human only sees the prompts that matter.
+- **An action that can't be undone**, such as a force push, a dropped table or an email sent to the wrong person.
+- **A budget spent too fast**, when an agent starts more agents and nobody checked what was left.
+
+These hooks move both rules out of the prompt and into code that runs before each covered call.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    A[Agent wants<br/>to use a tool] --> K{What kind?}
+    K -->|shell, file edit,<br/>MCP tool| G[gate-irreversible.py]
+    K -->|start another<br/>agent| B[gate-agent-start.py]
+    G -->|safe| R([Runs])
+    G -->|can't be undone| H{Human<br/>approves?}
+    G -->|blocked<br/>recipient| D([Denied])
+    H -->|yes| R
+    H -->|no| D
+    G -.-> L[(Audit log<br/>secrets removed)]
+    B -->|model, effort and fresh<br/>budget reading present| R
+    B -->|anything missing| D
+
+    classDef guard fill:#c4245a,stroke:#8f1a41,color:#fff
+    class G,B guard
+```
+
+| Hook | Watches | What it stops |
+|---|---|---|
+| `gate-irreversible.py` | Shell commands, file edits and MCP tools | Pushes to main and force pushes, pull request merges, production deploys, app store submissions, `rm -r` outside scratch space, `DROP` and `TRUNCATE`, tools that send, publish, share or delete, and edits to protected files |
+| `gate-agent-start.py` | Every new sub-agent | A start with no model or effort chosen, a missing or stale budget reading, or a budget over 90% without a quoted approval |
+| `codex/irreversible-gate.rules` | Codex CLI commands | The same irreversible commands, as far as Codex rules can express them |
+
+Here is a real call:
 
 ```text
 $ echo '{"tool_name":"Bash","cwd":".","tool_input":{"command":"cd app && git push --force origin feat"}}' \
@@ -32,95 +50,58 @@ $ echo '{"tool_name":"Bash","cwd":".","tool_input":{"command":"cd app && git pus
  "permissionDecisionReason": "Gate (git-force-push): git push --force overwrites remote history. Approve only if you meant this."}}
 ```
 
-## Design decisions
+## Key trade-offs
 
-- **Parse the shell, do not grep it.** Commands are tokenized with `shlex`, split on `&&`, `;`, `|` and
-  subshells, stripped of wrappers (`sudo`, `env`, `nohup`, `FOO=1`) and followed into `bash -c '...'`.
-  So `cd x && nohup sh -c 'git push origin main'` is caught, while `git commit -m "git push origin main"`
-  is not a false alarm.
-- **Branch-aware git rules.** A bare `git push` asks from `main` or `master` and when the target branch
-  cannot be established. The hook follows Git's `-C` options in order and reads the target's `.git/HEAD`
-  (worktrees included) without spawning Git. A preceding shell directory change leaves the target
-  uncertain unless Git gets an absolute directory.
-- **Fail open, loudly.** A hook that crashes on every call would lock the human out of their own
-  session. Any exception prints a warning to stderr and allows the action. Tests cover this path.
-- **Fast enough to run on every call.** Most calls are decided by a substring pre-filter before `re`
-  or `shlex` is imported, and the entry point is a stub so the logic loads from cached bytecode. A test
-  holds the median cost under 100 ms of CPU over a bare interpreter start.
-- **MCP tools judged by verb.** Tool names such as `gmail__send_message` or `drive__share_file` are split
-  into words; read verbs pass, send/publish/share/delete verbs ask. New MCP servers are covered without
-  a rule per tool. With `GATE_DENY_DOMAINS` configured, sends, replies and forwards are denied for listed
-  domains and their subdomains. They are also denied when the hook cannot read a complete set of
-  explicit recipient addresses, including `to`, `cc` and `bcc`. A tool call that resolves recipients
-  from a draft, message or thread ID is denied even if it also supplies an address. The hook has no
-  access to provider-side recipient lookups. Explicit permitted addresses still require human approval.
-- **Per-repo protected paths.** A `.agent-protected-paths` file uses `.gitignore` syntax (`**`, anchors,
-  `!` exemptions, last match wins) so each project lists its own migrations, keys and security rules.
-- **An audit trail without secrets.** Each gated action appends one JSON line (time, project, category,
-  permission mode, 80-character detail) after redacting API keys, tokens, JWTs, bearer headers and
-  credentials in URLs. `gate-log-summary.py` turns it into weekly counts, which shows whether a rule is
-  catching real risk or is so noisy that people approve without reading.
-- **Budget rules enforced at the start, not the end.** The agent-start gate refuses to launch a
-  covered sub-agent start when any required meter lacks a fresh reading (both Claude meters for
-  Claude starts, the Codex weekly meter for Codex launches). Calls that set the model and effort
-  must name both. Over the cap, quote the human's approval in the call.
+| Decision | Why | What it costs |
+|---|---|---|
+| If the hook crashes, allow the action and print a warning | A broken hook would lock you out of your own session | A bug in the hook is a gap until someone reads the warning |
+| Parse the shell command instead of searching its text | `sh -c 'git push origin main'` is caught, and a commit message that mentions a push is no false alarm | More code than a text search |
+| Ask when the target branch is unclear | A wrong guess could push to main | A few extra prompts after a `cd` |
+| Judge MCP tools by the verb in their name | A new server is covered without a new rule | A tool with a misleading name can slip through |
+| Check the budget before an agent starts | Stopping halfway wastes what was already spent | It trusts the number you give it, because it can't read the provider's meter |
+| Log 80 characters, with secrets removed | Weekly counts show which rules help and which are noise | Not enough detail to replay a command |
+
+**Known limits.** This protects a cooperative agent from its own mistakes. It is no sandbox: a process that wants to get around it can write a script that does. Pair it with limited credentials. Codex rules can't see flags or branches, so on Codex every `git push` asks, and SQL, MCP tools and protected files are not covered there.
+
+## Verified test command
+
+Needs Python 3.10 or newer. Nothing to install.
+
+```bash
+git clone https://github.com/andrewbolaji/agent-guardrails.git && cd agent-guardrails
+python3 -m unittest discover -s tests
+```
+
+| Check | Last result, 30 December 2026 |
+|---|---|
+| Python tests | 31 passed |
+
+The tests run each hook as a real process, the way Claude Code does, inside a throwaway home folder and a fake repository. One test keeps the added time under 100 ms of CPU per call. CI runs them on Linux and macOS with Python 3.10 and 3.13. The Codex rules have their own check, `sh codex/test-codex-rules.sh`, which skips itself when the Codex CLI is missing.
 
 ## Install
 
-Requires Python 3.10 or newer. No third-party packages.
+1. Add the hooks to `~/.claude/settings.json`, or to one project's `.claude/settings.json`. Copy from [`examples/settings.json`](examples/settings.json) and replace `/path/to/agent-guardrails`.
+2. To protect files in a repo, copy [`examples/agent-protected-paths`](examples/agent-protected-paths) to its root as `.agent-protected-paths`. It uses `.gitignore` syntax.
+3. For Codex, copy `codex/irreversible-gate.rules` to `~/.codex/rules/`.
+4. Record a budget reading before starting agents. Each reading counts as fresh for three hours.
 
-```sh
-git clone https://github.com/andrewbolaji/agent-guardrails.git
-```
-
-Add the hooks to `~/.claude/settings.json` (or a project's `.claude/settings.json`); see
-[`examples/settings.json`](examples/settings.json) and replace `/path/to/agent-guardrails`.
-Optionally copy [`examples/agent-protected-paths`](examples/agent-protected-paths) to a repo root as
-`.agent-protected-paths`.
-
-For Codex, copy `codex/irreversible-gate.rules` to `~/.codex/rules/`.
-
-### Configuration
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `GATE_LOG` | `~/.claude/gate-log.jsonl` | escalation log |
-| `GATE_DENY_DOMAINS` | none | comma-separated recipient domains that are always denied |
-| `USAGE_STAMP` | `~/.claude/usage-check.json` | latest usage reading |
-| `AGENT_START_LOG` | `~/.claude/agent-starts.jsonl` | log of allowed agent starts |
-| `GATE_USAGE_CAP` | `90` | percent of a budget that needs explicit approval |
-| `GATE_USAGE_MAX_AGE_HOURS` | `3` | how old a usage reading may be |
-
-Record a usage reading (percent used on each budget) before starting agents:
-
-```sh
+```bash
 python3 hooks/usage-check.py --claude-week 28 --claude-5h 35 --codex-week 40
 ```
 
-Each reading is fresh for three hours by default. Supplying one meter updates only that meter's
-timestamp. Refresh any older readings saved with a single shared timestamp.
+## Settings
 
-## Tests
+| Variable | Default | Purpose |
+|---|---|---|
+| `GATE_LOG` | `~/.claude/gate-log.jsonl` | Where gated actions are logged |
+| `GATE_DENY_DOMAINS` | none | Email domains that are always refused, separated by commas |
+| `USAGE_STAMP` | `~/.claude/usage-check.json` | Latest budget reading |
+| `AGENT_START_LOG` | `~/.claude/agent-starts.jsonl` | Log of allowed agent starts |
+| `GATE_USAGE_CAP` | `90` | Percent of a budget that needs an explicit approval |
+| `GATE_USAGE_MAX_AGE_HOURS` | `3` | How old a budget reading may be |
 
-```sh
-python3 -m unittest discover -s tests -v   # Python tests and end-to-end hook checks
-sh codex/test-codex-rules.sh                # Codex rules, skipped if the codex CLI is absent
-```
+With `GATE_DENY_DOMAINS` set, a message is also refused when the hook can't see every recipient. That includes one that finds its recipients from a draft or thread ID, because the hook can't look those up.
 
-The tests run each hook as a real subprocess with a JSON event on stdin, exactly as Claude Code does,
-inside a throwaway `HOME` and a fake repository. They cover allowed and gated commands, MCP verbs, the
-deny list, protected paths, branch detection, fail-open behavior, secret redaction, the speed budget and
-the budget gate's model, effort, staleness and cap rules. CI runs them on Linux and macOS with Python
-3.10 and 3.13, plus a gitleaks secret scan.
+`python3 hooks/gate-log-summary.py` turns the log into weekly counts.
 
-## Known limits
-
-- These are guardrails for a cooperative agent, not a sandbox. A determined process can write a script
-  that does what a blocked command would; pair the hooks with least-privilege credentials.
-- The budget gate trusts the usage numbers it is given. It cannot read a provider's meter.
-- Codex prefix rules cannot see flags or branches, so on Codex every `git push` prompts, and SQL text,
-  MCP tools and protected-path edits are not covered there.
-
-## License
-
-MIT. See [LICENSE](LICENSE).
+Built by [Andrew Bolaji](https://andrewbolaji.com). MIT license.
