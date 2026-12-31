@@ -18,17 +18,15 @@ These hooks move both rules out of the prompt and into code that runs before eac
 ## Architecture
 
 ```mermaid
-flowchart LR
-    A[Agent wants<br/>to use a tool] --> K{What kind?}
-    K -->|shell, file edit,<br/>MCP tool| G[gate-irreversible.py]
-    K -->|start another<br/>agent| B[gate-agent-start.py]
+flowchart TB
+    A[Agent wants to use a tool] -->|shell, file edit<br/>or MCP tool| G[gate-irreversible.py]
+    A -->|start another agent| B[gate-agent-start.py]
     G -->|safe| R([Runs])
     G -->|can't be undone| H{Human<br/>approves?}
-    G -->|blocked<br/>recipient| D([Denied])
+    G -->|blocked recipient| D([Denied])
     H -->|yes| R
     H -->|no| D
-    G -.-> L[(Audit log<br/>secrets removed)]
-    B -->|model, effort and fresh<br/>budget reading present| R
+    B -->|model, effort and<br/>fresh budget reading| R
     B -->|anything missing| D
 
     classDef guard fill:#c4245a,stroke:#8f1a41,color:#fff
