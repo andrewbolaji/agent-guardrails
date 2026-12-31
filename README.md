@@ -1,4 +1,6 @@
-# Agent Guardrails
+<p align="center">
+  <img src="docs/img/hero.png" alt="Agent Guardrails. An agent runs a force push and the hook stops it to ask a human." width="100%">
+</p>
 
 [![CI](https://github.com/andrewbolaji/agent-guardrails/actions/workflows/ci.yml/badge.svg)](https://github.com/andrewbolaji/agent-guardrails/actions/workflows/ci.yml) ![Python](https://img.shields.io/badge/python-3.10%2B-blue) ![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
@@ -18,6 +20,7 @@ These hooks move both rules out of the prompt and into code that runs before eac
 ## Architecture
 
 ```mermaid
+%%{init: {"theme": "base", "themeVariables": {"fontSize": "16px", "primaryColor": "#1d2521", "primaryTextColor": "#f4f5f2", "primaryBorderColor": "#5b6a62", "lineColor": "#8b949e", "edgeLabelBackground": "#1d2521", "tertiaryTextColor": "#f4f5f2"}}}%%
 flowchart TB
     A[Agent wants to use a tool] -->|shell, file edit<br/>or MCP tool| G[gate-irreversible.py]
     A -->|start another agent| B[gate-agent-start.py]
@@ -29,8 +32,14 @@ flowchart TB
     B -->|model, effort and<br/>fresh budget reading| R
     B -->|anything missing| D
 
-    classDef guard fill:#c4245a,stroke:#8f1a41,color:#fff
+    classDef step fill:#1d2521,stroke:#5b6a62,color:#f4f5f2,stroke-width:1.5px
+    class A,H step
+    classDef guard fill:#c4245a,stroke:#ff8fb0,color:#ffffff,stroke-width:2px
     class G,B guard
+    classDef good fill:#1b5e40,stroke:#5fd39a,color:#ffffff,stroke-width:1.5px
+    class R good
+    classDef stop fill:#4a1f2e,stroke:#ff7fa6,color:#ffffff,stroke-width:1.5px
+    class D stop
 ```
 
 | Hook | Watches | What it stops |
