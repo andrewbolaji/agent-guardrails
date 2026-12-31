@@ -1,0 +1,11 @@
+# Security fixes open a pull request as soon as they exist (repository setting).
+# This adds one grouped pull request a quarter for the workflow actions.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: quarterly
+    groups:
+      actions:
+        patterns: ["*"]
